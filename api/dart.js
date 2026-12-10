@@ -1,8 +1,54 @@
 // L.POINT 제안서 스튜디오 · DART 전용 중계 (Vercel 함수, 서울 icn1)
-// - opendart.fss.or.kr 의 company.json / list.json / fnlttSinglAcnt.json 세 가지만 허용
+// - opendart.fss.or.kr 의 company.json / list.json / fnlttSinglAcnt.json / corpCode.xml(기업명→고유번호 검색) 만 허용
 // - 인증키는 서버에 저장하지 않음. 요청 본문(key)으로 받아 그대로 전달
 // - 인증키는 로그·오류 문구 어디에도 남기지 않음(마스킹)
 const BASE = "https://opendart.fss.or.kr/api/";
+const zlib = require("zlib");
+let CORP_CACHE = null; // { at, list: [[code,name,stock,norm]] } 서버 메모리 캐시(12시간)
+
+function normName(v) {
+  return String(v || "").replace(/주식회사|㈜|\(주\)|유한회사/g, "").replace(/[\s·ㆍ.,()（）\[\]_-]/g, "").toLowerCase();
+}
+function unzipFirst(buf) {
+  // ZIP 중앙 디렉터리에서 첫 파일을 찾아 압축 해제(외부 패키지 없이)
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error("고유번호 ZIP 형식이 아닙니다.");
+  const cd = buf.readUInt32LE(eocd + 16);
+  if (buf.readUInt32LE(cd) !== 0x02014b50) throw new Error("고유번호 ZIP 목록을 읽지 못했습니다.");
+  const method = buf.readUInt16LE(cd + 10), csize = buf.readUInt32LE(cd + 20), loc = buf.readUInt32LE(cd + 42);
+  const start = loc + 30 + buf.readUInt16LE(loc + 26) + buf.readUInt16LE(loc + 28);
+  const data = buf.subarray(start, start + csize);
+  return method === 8 ? zlib.inflateRawSync(data) : data;
+}
+async function loadCorpList(key) {
+  if (CORP_CACHE && Date.now() - CORP_CACHE.at < 12 * 3600 * 1000) return CORP_CACHE.list;
+  const r = await fetch(BASE + "corpCode.xml?crtfc_key=" + encodeURIComponent(key), { redirect: "manual", headers: { "User-Agent": "Mozilla/5.0" } });
+  if (r.status >= 300 && r.status < 400) { const e = new Error("OpenDART가 이 서버 주소를 차단했습니다."); e.code = "DART_BLOCKED"; throw e; }
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.readUInt32LE(0) !== 0x04034b50) {
+    const t = buf.toString("utf8", 0, 400);
+    const m = t.match(/<message>([^<]*)<\/message>/) || t.match(/"message"\s*:\s*"([^"]*)"/);
+    throw new Error("고유번호 목록을 받지 못했습니다" + (m ? ": " + m[1] : "."));
+  }
+  const xml = unzipFirst(buf).toString("utf8");
+  const list = [];
+  const re = /<list>([\s\S]*?)<\/list>/g; let m;
+  const pick = (b, tag) => { const x = b.match(new RegExp("<" + tag + ">([^<]*)</" + tag + ">")); return x ? x[1].trim() : ""; };
+  while ((m = re.exec(xml))) { const b = m[1]; const name = pick(b, "corp_name"); list.push([pick(b, "corp_code"), name, pick(b, "stock_code"), normName(name)]); }
+  if (!list.length) throw new Error("고유번호 목록이 비어 있습니다.");
+  CORP_CACHE = { at: Date.now(), list };
+  return list;
+}
+async function corpSearch(b) {
+  const key = String(b.key || "").trim();
+  if (!/^[0-9A-Za-z]{40}$/.test(key)) throw new Error("Open DART 인증키 40자리를 확인해 주세요.");
+  const names = (Array.isArray(b.names) ? b.names : [b.name]).map(normName).filter(Boolean).slice(0, 10);
+  if (!names.length) throw new Error("찾을 기업명을 넣어 주세요.");
+  const all = await loadCorpList(key);
+  const hits = all.filter(x => names.includes(x[3])).slice(0, 20).map(x => ({ corp_code: x[0], corp_name: x[1], stock_code: x[2] }));
+  return { list: hits, total: all.length };
+}
 
 function cors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -45,15 +91,21 @@ function buildUrl(b) {
     q.set("bsns_year", year); q.set("reprt_code", "11011");
     return BASE + "fnlttSinglAcnt.json?" + q;
   }
-  throw new Error("허용되지 않은 DART 요청 유형입니다(company·list·fin만 가능).");
+  throw new Error("허용되지 않은 DART 요청 유형입니다(company·list·fin·corp만 가능).");
 }
 
 module.exports = async function handler(req, res) {
   if (req.method === "OPTIONS") { cors(res); res.statusCode = 204; return res.end(); }
   if (req.method === "GET") return send(res, 200, { ok: true, service: "lpoint-dart-relay", region: process.env.VERCEL_REGION || "unknown" });
   if (req.method !== "POST") return send(res, 405, { ok: false, error: "POST만 허용됩니다." });
-  let url;
-  try { url = buildUrl(await readBody(req)); }
+  let url, body;
+  try { body = await readBody(req); }
+  catch (e) { return send(res, 400, { ok: false, error: "요청 본문이 올바른 JSON이 아닙니다." }); }
+  if (body && body.op === "corp") {
+    try { return send(res, 200, { ok: true, region: process.env.VERCEL_REGION || "unknown", data: await corpSearch(body) }); }
+    catch (e) { return send(res, e.code === "DART_BLOCKED" ? 502 : 400, { ok: false, code: e.code, error: mask(e.message) }); }
+  }
+  try { url = buildUrl(body); }
   catch (e) { return send(res, 400, { ok: false, error: mask(e.message) }); }
   try {
     const r = await fetch(url, {
@@ -73,3 +125,4 @@ module.exports = async function handler(req, res) {
     return send(res, 502, { ok: false, error: "OpenDART 연결 실패: " + mask(e && e.message) });
   }
 };
+
