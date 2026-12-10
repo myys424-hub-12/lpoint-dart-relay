@@ -4,6 +4,17 @@
 // - 인증키는 로그·오류 문구 어디에도 남기지 않음(마스킹)
 const BASE = "https://opendart.fss.or.kr/api/";
 const zlib = require("zlib");
+const RELAY_VERSION = "2026-12-10-shared";
+// 팀 공용 키(선택): Vercel Environment Variables에 DART_KEY·TEAM_PASS. 요청에 40자리 개인 키가 없고 teamPass가 맞을 때만 사용(개인 키 우선).
+function safeEqual(a, b) { a = String(a || ""); b = String(b || ""); if (!a || !b || a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; }
+function applySharedKey(body) {
+  if (!body || /^[0-9A-Za-z]{40}$/.test(String(body.key || "").trim())) return;
+  if (!body.teamPass) return;
+  if (!process.env.TEAM_PASS) throw new Error("이 중계에는 팀 공용 키가 설정되어 있지 않습니다(TEAM_PASS 없음). 개인 DART 인증키를 입력해 주세요.");
+  if (!safeEqual(body.teamPass, process.env.TEAM_PASS)) throw new Error("팀 비밀번호가 맞지 않습니다.");
+  if (!/^[0-9A-Za-z]{40}$/.test(String(process.env.DART_KEY || "").trim())) throw new Error("중계에 공용 DART 키(DART_KEY)가 없거나 40자리가 아닙니다.");
+  body.key = String(process.env.DART_KEY).trim();
+}
 let CORP_CACHE = null; // { at, list: [[code,name,stock,norm]] } 서버 메모리 캐시(12시간)
 
 function normName(v) {
@@ -129,11 +140,13 @@ function buildUrl(b) {
 
 module.exports = async function handler(req, res) {
   if (req.method === "OPTIONS") { cors(res); res.statusCode = 204; return res.end(); }
-  if (req.method === "GET") return send(res, 200, { ok: true, service: "lpoint-dart-relay", region: process.env.VERCEL_REGION || "unknown" });
+  if (req.method === "GET") return send(res, 200, { ok: true, service: "lpoint-dart-relay", v: RELAY_VERSION, region: process.env.VERCEL_REGION || "unknown", shared: !!(process.env.DART_KEY && process.env.TEAM_PASS) });
   if (req.method !== "POST") return send(res, 405, { ok: false, error: "POST만 허용됩니다." });
   let url, body;
   try { body = await readBody(req); }
   catch (e) { return send(res, 400, { ok: false, error: "요청 본문이 올바른 JSON이 아닙니다." }); }
+  try { applySharedKey(body); }
+  catch (e) { return send(res, 400, { ok: false, error: mask(e.message) }); }
   if (body && body.op === "suggest") {
     try { return send(res, 200, { ok: true, region: process.env.VERCEL_REGION || "unknown", data: await corpSuggest(body) }); }
     catch (e) { return send(res, e.code === "DART_BLOCKED" ? 502 : 400, { ok: false, code: e.code, error: mask(e.message) }); }
