@@ -1,5 +1,5 @@
 // L.POINT 제안서 스튜디오 · DART 전용 중계 (Vercel 함수, 서울 icn1)
-// - opendart.fss.or.kr 의 company.json / list.json / fnlttSinglAcnt.json / corpCode.xml(기업명→고유번호 검색) 만 허용
+// - opendart.fss.or.kr 의 company.json / list.json / fnlttSinglAcnt.json / corpCode.xml(기업명→고유번호 검색·자동완성) 만 허용
 // - 인증키는 서버에 저장하지 않음. 요청 본문(key)으로 받아 그대로 전달
 // - 인증키는 로그·오류 문구 어디에도 남기지 않음(마스킹)
 const BASE = "https://opendart.fss.or.kr/api/";
@@ -48,6 +48,38 @@ async function corpSearch(b) {
   const all = await loadCorpList(key);
   const hits = all.filter(x => names.includes(x[3])).slice(0, 20).map(x => ({ corp_code: x[0], corp_name: x[1], stock_code: x[2] }));
   return { list: hits, total: all.length };
+}
+
+// 자동완성·비슷한 이름: 부분 일치(정확 > 앞부분 > 포함) 우선, 없으면 글자쌍 유사도. 상장사(종목코드) 우선
+function bigrams(t) { const o = []; for (let i = 0; i < t.length - 1; i++) o.push(t.slice(i, i + 2)); return o.length ? o : [t]; }
+function similarity(a, b) { const A = bigrams(a), B = bigrams(b); let m = 0; const used = B.slice(); A.forEach(x => { const i = used.indexOf(x); if (i >= 0) { m++; used.splice(i, 1); } }); return 2 * m / (A.length + B.length); }
+function rankCorp(all, q, limit) {
+  const n = normName(q); if (!n) return { list: [], similar: false };
+  const scored = [];
+  for (const x of all) {
+    const k = x[3]; let s = 0;
+    if (k === n) s = 100; else if (k.startsWith(n)) s = 80 - Math.min(20, k.length - n.length); else if (n.length >= 2 && k.includes(n)) s = 55 - Math.min(20, k.length - n.length);
+    if (s) scored.push([s + (x[2] ? 15 : 0), x]);
+  }
+  let similar = false;
+  // 브랜드명(예: 매일우유)처럼 정확히 없으면 앞글자를 줄여 가며 찾기(매일우 → 매일 → 매일유업·매일홀딩스)
+  for (let L = n.length - 1; !scored.length && L >= 2; L--) {
+    const pre = n.slice(0, L);
+    for (const x of all) if (x[3].startsWith(pre)) scored.push([60 + L - Math.min(20, x[3].length - L) + (x[2] ? 15 : 0), x]);
+    if (scored.length) similar = true;
+  }
+  if (!scored.length && n.length >= 2) {
+    similar = true;
+    for (const x of all) { if (Math.abs(x[3].length - n.length) > 4) continue; const v = similarity(n, x[3]); if (v >= 0.5) scored.push([v * 100 + (x[2] ? 15 : 0), x]); }
+  }
+  scored.sort((a, b) => b[0] - a[0] || a[1][1].length - b[1][1].length);
+  return { similar, list: scored.slice(0, limit || 10).map(([, x]) => ({ corp_code: x[0], corp_name: x[1], stock_code: x[2] })) };
+}
+async function corpSuggest(b) {
+  const key = String(b.key || "").trim();
+  if (!/^[0-9A-Za-z]{40}$/.test(key)) throw new Error("Open DART 인증키 40자리를 확인해 주세요.");
+  const all = await loadCorpList(key);
+  return rankCorp(all, String(b.q || "").slice(0, 40), 10);
 }
 
 function cors(res) {
@@ -101,6 +133,10 @@ module.exports = async function handler(req, res) {
   let url, body;
   try { body = await readBody(req); }
   catch (e) { return send(res, 400, { ok: false, error: "요청 본문이 올바른 JSON이 아닙니다." }); }
+  if (body && body.op === "suggest") {
+    try { return send(res, 200, { ok: true, region: process.env.VERCEL_REGION || "unknown", data: await corpSuggest(body) }); }
+    catch (e) { return send(res, e.code === "DART_BLOCKED" ? 502 : 400, { ok: false, code: e.code, error: mask(e.message) }); }
+  }
   if (body && body.op === "corp") {
     try { return send(res, 200, { ok: true, region: process.env.VERCEL_REGION || "unknown", data: await corpSearch(body) }); }
     catch (e) { return send(res, e.code === "DART_BLOCKED" ? 502 : 400, { ok: false, code: e.code, error: mask(e.message) }); }
@@ -125,4 +161,3 @@ module.exports = async function handler(req, res) {
     return send(res, 502, { ok: false, error: "OpenDART 연결 실패: " + mask(e && e.message) });
   }
 };
-
