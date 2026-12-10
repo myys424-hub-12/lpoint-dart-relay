@@ -114,7 +114,8 @@ function buildUrl(b) {
   if (b.op === "list") {
     const bgn = String(b.bgn_de || ""), end = String(b.end_de || "");
     if (!/^\d{8}$/.test(bgn) || !/^\d{8}$/.test(end)) throw new Error("공시 조회 기간(YYYYMMDD)을 확인해 주세요.");
-    q.set("bgn_de", bgn); q.set("end_de", end); q.set("page_no", "1"); q.set("page_count", "20"); q.set("sort", "date"); q.set("sort_mth", "desc");
+    q.set("bgn_de", bgn); q.set("end_de", end); q.set("page_no", "1"); q.set("page_count", String(Math.min(Math.max(Number(b.page_count) || 20, 1), 100))); q.set("sort", "date"); q.set("sort_mth", "desc");
+    if (/^[A-J]$/.test(String(b.pblntf_ty || ""))) q.set("pblntf_ty", String(b.pblntf_ty));
     return BASE + "list.json?" + q;
   }
   if (b.op === "fin") {
